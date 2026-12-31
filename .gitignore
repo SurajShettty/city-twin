@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+
+# OSMnx download cache and saved road graph (re-created on first run)
+cache/
+gangavathi.graphml

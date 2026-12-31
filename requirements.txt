@@ -1,0 +1,4 @@
+osmnx
+scikit-learn
+fastapi
+uvicorn

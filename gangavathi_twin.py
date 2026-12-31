@@ -1,21 +1,25 @@
-"""Gangavathi digital twin - routes, closures, hospital reach and critical roads.
+"""City road twin for Gangavathi and Bangalore - routes, closures, hospital reach and critical roads.
 
 Setup:  pip install osmnx scikit-learn fastapi uvicorn
-Run:    python gangavathi_twin.py
+Run:    python gangavathi_twin.py             (Gangavathi)
+        python gangavathi_twin.py bangalore   (central Bangalore)
 Open:   http://127.0.0.1:8000  and use the tabs for directions,
         hospital access and weak points. "Close a road" works in all of them.
 
 The page itself is index.html. After editing it, just refresh the browser.
 
-The first run downloads the roads from OpenStreetMap and saves them to
-gangavathi_8000m.graphml. Delete that file to download fresh roads.
+The first run for a city downloads its roads from OpenStreetMap and saves them,
+for example to gangavathi_8000m.graphml. Delete that file to download fresh roads.
 
-Hospitals are listed in hospitals.json (from OpenStreetMap). Set "use" to true
-or false to choose which ones count, or add missing ones, then restart.
+Each city lists its hospitals (from OpenStreetMap) in hospitals_<city>.json. Set
+"use" to true or false to choose which ones count, or add missing ones, then restart.
+To add a city, add it to CITIES and create its hospitals file.
 """
+import argparse
 import heapq
 import json
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import networkx as nx
@@ -24,12 +28,33 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-CENTER = (15.4334, 76.5293)  # latitude, longitude
-RADIUS_M = 8000              # metres from the centre to each edge of the map
-GRAPH_FILE = Path(__file__).with_name(f"gangavathi_{RADIUS_M}m.graphml")
-PAGE_FILE = Path(__file__).with_name("index.html")
-HOSPITALS_FILE = Path(__file__).with_name("hospitals.json")
-REACH_MINUTES = (5, 10, 20)  # limits between the hospital reach colours
+FOLDER = Path(__file__).parent
+PAGE_FILE = FOLDER / "index.html"
+
+
+@dataclass(frozen=True)
+class City:
+    key: str           # used in file names
+    name: str
+    center: tuple      # latitude, longitude
+    radius_m: int      # metres from the centre to each edge of the map
+    zoom: int          # starting zoom level of the map
+    reach_minutes: tuple  # limits between the hospital access colours
+
+    @property
+    def graph_file(self):
+        return FOLDER / f"{self.key}_{self.radius_m}m.graphml"
+
+    @property
+    def hospitals_file(self):
+        return FOLDER / f"hospitals_{self.key}.json"
+
+
+CITIES = {city.key: city for city in (
+    City("gangavathi", "Gangavathi", (15.4334, 76.5293), 8000, 13, (5, 10, 20)),
+    City("bangalore", "Central Bangalore", (12.9756, 77.6050), 3000, 14, (3, 5, 8)),
+)}
+
 CRITICAL_COUNT = 10          # how many critical roads to list
 CUT_OFF_MINUTES = 60         # delay assumed for roads left with no route, for ranking
 
@@ -42,15 +67,15 @@ SPEEDS = {
 DEFAULT_SPEED = 20
 
 
-def load_graph():
+def load_graph(city):
     """Load saved roads, or download them on the first run."""
-    if GRAPH_FILE.exists():
-        return ox.load_graphml(GRAPH_FILE)
+    if city.graph_file.exists():
+        return ox.load_graphml(city.graph_file)
     print("Downloading roads from OpenStreetMap...")
-    graph = ox.graph_from_point(CENTER, dist=RADIUS_M, network_type="drive")
+    graph = ox.graph_from_point(city.center, dist=city.radius_m, network_type="drive")
     # Keep only roads that can all reach each other, so a route always exists.
     graph = ox.truncate.largest_component(graph, strongly=True)
-    ox.save_graphml(graph, GRAPH_FILE)
+    ox.save_graphml(graph, city.graph_file)
     return graph
 
 
@@ -111,8 +136,8 @@ def find_route(graph, a, b, closed=frozenset()):
             "minutes": round(seconds / 60, 1)}
 
 
-def load_hospitals():
-    places = json.loads(HOSPITALS_FILE.read_text(encoding="utf-8"))
+def load_hospitals(city):
+    places = json.loads(city.hospitals_file.read_text(encoding="utf-8"))
     return [place for place in places if place["use"]]
 
 
@@ -228,8 +253,8 @@ def critical_roads(graph, sources):
     return [{k: v for k, v in road.items() if k != "hit"} for road in ranked]
 
 
-def create_app(graph, hospitals):
-    app = FastAPI(title="Gangavathi digital twin")
+def create_app(city, graph, hospitals):
+    app = FastAPI(title=f"{city.name} road twin")
     # One feature per segment, so a two-way road is drawn and clicked once.
     segments = {d["segment"]: (u, v, d) for u, v, d in graph.edges(data=True)}
     roads = {"type": "FeatureCollection", "features": [
@@ -248,10 +273,10 @@ def create_app(graph, hospitals):
 
         Bands count up from the quickest; the last one is roads that are cut off.
         """
-        bands, km = {}, [0.0] * (len(REACH_MINUTES) + 2)
+        bands, km = {}, [0.0] * (len(city.reach_minutes) + 2)
         reach = hospital_reach(graph, sources, closed)
         for segment, minutes in reach.items():
-            band = len(km) - 1 if minutes is None else sum(minutes > m for m in REACH_MINUTES)
+            band = len(km) - 1 if minutes is None else sum(minutes > m for m in city.reach_minutes)
             bands[segment] = band
             km[band] += segments[segment][2]["length"] / 1000
         return reach, bands, [round(k, 1) for k in km]
@@ -261,7 +286,8 @@ def create_app(graph, hospitals):
 
     @app.get("/", response_class=HTMLResponse)
     def home():
-        config = json.dumps({"center": CENTER, "limits": REACH_MINUTES})
+        config = json.dumps({"name": city.name, "center": city.center, "zoom": city.zoom,
+                             "limits": city.reach_minutes})
         return PAGE_FILE.read_text(encoding="utf-8").replace("__CONFIG__", config)
 
     @app.get("/roads")
@@ -301,7 +327,11 @@ def create_app(graph, hospitals):
 
 
 if __name__ == "__main__":
-    town = add_segment_ids(add_times(load_graph()))
+    parser = argparse.ArgumentParser(description="Run the road twin for a city.")
+    parser.add_argument("city", nargs="?", default="gangavathi", choices=CITIES)
+    chosen = CITIES[parser.parse_args().city]
+    print(f"Loading {chosen.name}...")
+    town = add_segment_ids(add_times(load_graph(chosen)))
     print(f"Loaded {len(town.nodes)} junctions and {len(town.edges)} road segments")
     print("Ranking critical roads...")
-    uvicorn.run(create_app(town, load_hospitals()), host="127.0.0.1", port=8000)
+    uvicorn.run(create_app(chosen, town, load_hospitals(chosen)), host="127.0.0.1", port=8000)

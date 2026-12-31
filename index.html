@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Gangavathi digital twin</title>
+<title>Road twin</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -83,7 +83,7 @@ button:hover{background:var(--wash)}
 }
 </style></head><body>
 <aside id="side">
-  <header><h1>Gangavathi road twin</h1></header>
+  <header><h1 id="title">Road twin</h1></header>
   <div role="tablist" aria-label="What do you want to see?">
     <button role="tab" id="tab-route" aria-controls="view-route">Directions</button>
     <button role="tab" id="tab-access" aria-controls="view-access">Hospital access</button>
@@ -116,13 +116,14 @@ button:hover{background:var(--wash)}
   </div>
 </aside>
 <main id="stage">
-  <div id="map" aria-label="Map of Gangavathi"></div>
+  <div id="map" aria-label="Map"></div>
   <div id="banner" hidden><span>Click a road to close it. Click it again to reopen.</span><button id="done">Done</button></div>
   <div id="toast" role="status" hidden></div>
 </main>
 <script>
-const {center, limits} = __CONFIG__;
+const {name: city, center, zoom, limits} = __CONFIG__;
 const $ = id => document.getElementById(id);
+document.title = $('title').textContent = `${city} road twin`;
 // Build elements with text, never HTML: road names come from OpenStreetMap.
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -138,7 +139,7 @@ const BANDS = ['#15803d', '#eab308', '#ea580c', '#991b1b'].map((color, i) => ({
 }));
 BANDS.push({label: 'No route on this map', color: '#7e22ce', weight: 5});
 
-const map = L.map('map', {zoomControl: false}).setView(center, 13);
+const map = L.map('map', {zoomControl: false}).setView(center, zoom);
 L.control.zoom({position: 'topright'}).addTo(map);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
   {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
@@ -206,7 +207,7 @@ function middleOf(layer) {
 }
 function whereIs(point) {
   const metres = map.distance(center, point);
-  if (metres < 700) return 'in the town centre';
+  if (metres < 700) return 'in the centre';
   const east = (point.lng - center[1]) * Math.cos(center[0] * Math.PI / 180), north = point.lat - center[0];
   const names = ['east', 'north-east', 'north', 'north-west', 'west', 'south-west', 'south', 'south-east'];
   const turn = Math.round(Math.atan2(north, east) / (Math.PI / 4));
@@ -359,11 +360,13 @@ async function updateReach() {
   const result = [el('div', {className: 'big', textContent: `${share}%`}),
     el('div', {textContent: `of roads are within ${limits[1]} minutes of a hospital`}), bar, ...rows];
   if (closed.size) {
-    const worse = sum(data.km.slice(2)) - sum(data.normal_km.slice(2));
+    // Report the time limit that the closures push the most road past.
+    const pushed = limits.map((limit, i) => ({limit, km: sum(data.km.slice(i + 1)) - sum(data.normal_km.slice(i + 1))}));
+    const {limit, km: worse} = pushed.reduce((a, b) => b.km > a.km ? b : a);
     const roadsClosed = `With ${plural(closed.size, 'road')} closed, `;
     result.push(el('div', {className: worse >= .05 ? 'note bad' : 'note good', textContent: roadsClosed + (worse >= .05
-      ? `${worse.toFixed(1)} km more road is over ${limits[1]} minutes from a hospital.`
-      : `no more roads are pushed over ${limits[1]} minutes from a hospital.`)}));
+      ? `${worse.toFixed(1)} km more road is over ${limit} minutes from a hospital.`
+      : 'hospital access stays about the same.')}));
   }
   $('access-result').replaceChildren(...result);
 }
@@ -387,9 +390,10 @@ function renderWeak() {
     weakWeights.set(road.id, 7);
     road.similar.forEach(id => weakWeights.set(id, 4));
     const effects = [];
-    if (road.cut_off_km) effects.push(`${road.cut_off_km} km of road has no other way to a hospital on this map.`);
+    if (road.cut_off_km) effects.push(`${road.cut_off_km} km of road has no other way to a hospital, given one-way streets and the edge of this map.`);
     if (road.slower_km) effects.push(`Trips from ${road.slower_km} km of road take ${road.extra_minutes} min longer on average.`);
-    const headline = road.slower_km ? `+${road.extra_minutes} min to hospital` : road.cut_off_km ? 'No other way on this map' : 'Small delays';
+    const headline = road.cut_off_km > road.slower_km ? 'No other way on this map'
+      : road.slower_km ? `+${road.extra_minutes} min to hospital` : 'Small delays';
     const head = el('button', {onclick: () => selectWeak(road.id)}, el('span', {className: 'rank', textContent: i + 1}),
       el('span', {}, el('b', {textContent: `${nameOf(layer)}: ${headline}`}), el('small', {textContent: `Affects ${(road.slower_km + road.cut_off_km).toFixed(1)} km of road, ${whereIs(middle)}`})));
     head.setAttribute('aria-expanded', false);

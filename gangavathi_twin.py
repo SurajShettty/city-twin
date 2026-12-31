@@ -2,10 +2,10 @@
 
 Setup:  pip install osmnx scikit-learn fastapi uvicorn
 Run:    python gangavathi_twin.py
-Open:   http://127.0.0.1:8000  (click a start point, then an end point)
-        Use "Close roads" to block roads and see how the route changes.
-        Use "Hospital reach" to colour roads by drive time to a hospital.
-        Use "Critical roads" to see which closures would hurt hospital access most.
+Open:   http://127.0.0.1:8000  and use the tabs for directions,
+        hospital access and weak points. "Close a road" works in all of them.
+
+The page itself is index.html. After editing it, just refresh the browser.
 
 The first run downloads the roads from OpenStreetMap and saves them to
 gangavathi_8000m.graphml. Delete that file to download fresh roads.
@@ -27,6 +27,7 @@ from fastapi.responses import HTMLResponse
 CENTER = (15.4334, 76.5293)  # latitude, longitude
 RADIUS_M = 8000              # metres from the centre to each edge of the map
 GRAPH_FILE = Path(__file__).with_name(f"gangavathi_{RADIUS_M}m.graphml")
+PAGE_FILE = Path(__file__).with_name("index.html")
 HOSPITALS_FILE = Path(__file__).with_name("hospitals.json")
 REACH_MINUTES = (5, 10, 20)  # limits between the hospital reach colours
 CRITICAL_COUNT = 10          # how many critical roads to list
@@ -248,19 +249,20 @@ def create_app(graph, hospitals):
         Bands count up from the quickest; the last one is roads that are cut off.
         """
         bands, km = {}, [0.0] * (len(REACH_MINUTES) + 2)
-        for segment, minutes in hospital_reach(graph, sources, closed).items():
+        reach = hospital_reach(graph, sources, closed)
+        for segment, minutes in reach.items():
             band = len(km) - 1 if minutes is None else sum(minutes > m for m in REACH_MINUTES)
             bands[segment] = band
             km[band] += segments[segment][2]["length"] / 1000
-        return bands, [round(k, 1) for k in km]
+        return reach, bands, [round(k, 1) for k in km]
 
-    normal_km = reach_bands(frozenset())[1]
+    normal_km = reach_bands(frozenset())[2]
     critical = critical_roads(graph, sources)
 
     @app.get("/", response_class=HTMLResponse)
     def home():
-        return (PAGE.replace("__CENTER__", str(list(CENTER)))
-                .replace("__REACH_MINUTES__", str(list(REACH_MINUTES))))
+        config = json.dumps({"center": CENTER, "limits": REACH_MINUTES})
+        return PAGE_FILE.read_text(encoding="utf-8").replace("__CONFIG__", config)
 
     @app.get("/roads")
     def get_roads():
@@ -287,239 +289,15 @@ def create_app(graph, hospitals):
 
     @app.get("/reach")
     def get_reach(closed: list[int] = Query([])):
-        bands, km = reach_bands(set(closed))
-        return {"bands": bands, "km": km, "normal_km": normal_km}
+        reach, bands, km = reach_bands(set(closed))
+        minutes = {s: None if m is None else round(m, 1) for s, m in reach.items()}
+        return {"minutes": minutes, "bands": bands, "km": km, "normal_km": normal_km}
 
     @app.get("/critical")
     def get_critical():
         return critical
 
     return app
-
-
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Gangavathi digital twin</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
- html,body,#map{height:100%;margin:0}
- #panel{position:absolute;z-index:1000;top:12px;right:12px;width:280px;
-  background:#fff;padding:12px 16px;border-radius:8px;
-  font:15px system-ui;box-shadow:0 2px 10px #0003;
-  box-sizing:border-box;max-height:calc(100% - 50px);overflow:auto}
- #panel button{font:inherit;margin:10px 6px 0 0;padding:4px 10px;cursor:pointer}
- #panel button[aria-pressed=true]{background:#1f2937;color:#fff}
- #reach-key{margin-top:10px;font-size:14px;line-height:1.6}
- #reach-key i{display:inline-block;width:20px;height:5px;margin-right:8px;vertical-align:middle}
- #critical-list{margin-top:10px;font-size:14px}
- #critical-list button{display:block;width:100%;margin:4px 0 0;text-align:left;font-size:13px}
- .rank{background:#db2777;border:2px solid #fff;border-radius:50%;color:#fff;
-  font:bold 12px/18px system-ui;text-align:center}
- .hospital{background:#fff;border:2px solid #be123c;border-radius:4px;color:#be123c;
-  font:bold 13px/16px system-ui;text-align:center}
- #closures{margin-top:8px;color:#555}
-</style></head><body>
-<div id="map"></div><div id="panel">
- <div id="message" role="status">Click a start point</div>
- <button id="mode" aria-pressed="false">Close roads</button><button id="reopen" hidden>Reopen all</button>
- <button id="reach" aria-pressed="false">Hospital reach</button>
- <button id="critical" aria-pressed="false">Critical roads</button>
- <div id="closures"></div>
- <div id="reach-key" hidden></div>
- <div id="critical-list" hidden></div>
-</div>
-<script>
-const map = L.map('map').setView(__CENTER__, 13);
-const $ = id => document.getElementById(id);
-const say = message => { $('message').textContent = message; };
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-  {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
-
-const OPEN = {color: '#52708f', weight: 2, opacity: .8, dashArray: null};
-const CLOSED = {color: '#111', weight: 5, opacity: 1, dashArray: '4 7'};
-const LIMITS = __REACH_MINUTES__;
-const COLORS = ['#15803d', '#eab308', '#ea580c', '#991b1b'];
-const BANDS = COLORS.map((color, i) => ({
-  color, weight: i ? 3 : 2,
-  label: i === 0 ? `Under ${LIMITS[0]} min`
-    : i < LIMITS.length ? `${LIMITS[i - 1]} to ${LIMITS[i]} min` : `Over ${LIMITS[i - 1]} min`,
-}));
-BANDS.push({label: 'No route on this map', color: '#7e22ce', weight: 5});
-const closed = new Map();  // segment id -> road on the map
-const drawn = L.layerGroup().addTo(map);
-let closing = false, start = null, trip = null, request = 0;
-const layers = new Map();  // segment id -> road on the map
-const critical = new Map();  // segment id -> line weight, while critical roads are shown
-let reach = null, reachRequest = 0;  // reach is null while hospital reach is off
-
-function roadStyle(road) {
-  const {id} = road.properties;
-  if (closed.has(id)) return CLOSED;
-  if (critical.has(id)) return {...OPEN, color: '#db2777', weight: critical.get(id), opacity: 1};
-  const band = reach && BANDS[reach[id]];
-  return band ? {...OPEN, color: band.color, weight: band.weight} : OPEN;
-}
-const roads = L.geoJSON(null, {renderer: L.canvas(), interactive: false, style: roadStyle,
-  onEachFeature: (road, layer) => layers.set(road.properties.id, layer)}).addTo(map);
-const loaded = fetch('/roads').then(r => r.json()).then(data => { roads.addData(data); });
-
-function clickRoad(latlng) {
-  // Pick the nearest road, as long as the click is within 12 pixels of it.
-  const point = map.latLngToLayerPoint(latlng);
-  let nearest = null, best = 12;
-  roads.eachLayer(layer => {
-    const hit = layer.closestLayerPoint(point);
-    if (hit && hit.distance < best) { nearest = layer; best = hit.distance; }
-  });
-  if (!nearest) { say('No road there. Click closer to a road.'); return; }
-  toggleRoad(nearest);
-}
-
-function toggleRoad(layer) {
-  const {id, name} = layer.feature.properties;
-  if (closed.delete(id)) { layer.setStyle(roadStyle(layer.feature)); say(`Reopened: ${name}`); }
-  else { closed.set(id, layer); layer.setStyle(CLOSED).bringToFront(); say(`Closed: ${name}`); }
-  closuresChanged();
-}
-
-function closuresChanged() {
-  $('closures').textContent = closed.size ? `Closed road segments: ${closed.size}` : '';
-  $('reopen').hidden = !closed.size;
-  document.querySelectorAll('#critical-list button').forEach(button =>
-    button.setAttribute('aria-pressed', closed.has(+button.dataset.id)));
-  if (trip) showRoute();
-  if (reach) showReach();
-}
-
-$('mode').onclick = () => {
-  closing = !closing;
-  $('mode').setAttribute('aria-pressed', closing);
-  $('mode').textContent = closing ? 'Done' : 'Close roads';
-  if (closing) say('Click a road to close or reopen it');
-  else if (trip) showRoute();
-  else say(start ? 'Click an end point' : 'Click a start point');
-};
-$('reopen').onclick = () => {
-  closed.clear();
-  roads.setStyle(roadStyle);
-  say(start ? 'Click an end point' : 'Click a start point');
-  closuresChanged();
-};
-
-const dot = (point, color) =>
-  L.circleMarker(point, {radius: 7, color, fillOpacity: 1, interactive: false}).addTo(drawn);
-const line = (coords, style) =>
-  L.polyline(coords.map(([x, y]) => [y, x]), {interactive: false, ...style}).addTo(drawn);
-
-const addClosed = query => closed.forEach((_, id) => query.append('closed', id));
-
-const hospitals = L.layerGroup();
-fetch('/hospitals').then(r => r.json()).then(list => list.forEach(({name, lat, lon}) =>
-  L.marker([lat, lon], {title: name, alt: name, bubblingMouseEvents: true,
-    icon: L.divIcon({className: 'hospital', html: 'H', iconSize: [16, 16]})}).addTo(hospitals)));
-
-async function showReach() {
-  const current = ++reachRequest, query = new URLSearchParams();
-  addClosed(query);
-  const result = await (await fetch('/reach?' + query)).json();
-  if (current !== reachRequest) return;  // closures changed, or reach was turned off
-  reach = result.bands;
-  roads.setStyle(roadStyle);
-  $('reach-key').hidden = false;
-  $('reach-key').innerHTML = '<b>Drive to nearest hospital</b>' + BANDS.map(({label, color}, i) => {
-    const change = result.km[i] - result.normal_km[i];
-    const note = Math.abs(change) < .05 ? '' : ` (${change > 0 ? '+' : ''}${change.toFixed(1)})`;
-    return `<div><i style="background:${color}"></i>${label}: ${result.km[i]} km${note}</div>`;
-  }).join('');
-}
-
-function setReach(on) {
-  $('reach').setAttribute('aria-pressed', on);
-  if (on) { hospitals.addTo(map); reach ??= {}; showReach(); return; }
-  reachRequest++; reach = null;
-  hospitals.remove();
-  roads.setStyle(roadStyle);
-  $('reach-key').hidden = true;
-}
-$('reach').onclick = () => setReach(!reach);
-
-const ranks = L.layerGroup();
-const criticalRoads = Promise.all([fetch('/critical').then(r => r.json()), loaded]).then(([list]) => {
-  $('critical-list').innerHTML = '<b>Worst roads to lose</b><div>Click one to close or reopen it</div>';
-  list.forEach((road, i) => {
-    const layer = layers.get(road.id), points = layer.getLatLngs();
-    const k = Math.floor((points.length - 1) / 2);
-    const middle = L.latLngBounds(points[k], points[k + 1]).getCenter();
-    const effects = [];
-    if (road.cut_off_km) effects.push(`${road.cut_off_km} km with no route`);
-    if (road.slower_km) effects.push(`${road.slower_km} km slower by ${road.extra_minutes} min on average`);
-    const button = document.createElement('button');
-    button.dataset.id = road.id;
-    button.textContent = `${i + 1}. ${layer.feature.properties.name}: ${effects.join(', ') || 'small delays'}`;
-    button.setAttribute('aria-pressed', closed.has(road.id));
-    const toggle = () => {
-      if (!reach) setReach(true);
-      toggleRoad(layer);
-      if (!map.getBounds().contains(middle)) map.panTo(middle);
-    };
-    button.onclick = toggle;
-    $('critical-list').append(button);
-    L.marker(middle, {title: button.textContent,
-      icon: L.divIcon({className: 'rank', html: i + 1, iconSize: [18, 18]})}).on('click', toggle).addTo(ranks);
-  });
-  return list;
-});
-
-$('critical').onclick = async () => {
-  const on = $('critical').getAttribute('aria-pressed') !== 'true';
-  $('critical').setAttribute('aria-pressed', on);
-  const list = await criticalRoads;
-  if (on !== ($('critical').getAttribute('aria-pressed') === 'true')) return;  // clicked again
-  critical.clear();
-  if (on) list.forEach(road => {
-    road.similar.forEach(id => critical.set(id, 4));
-    critical.set(road.id, 7);
-  });
-  if (on) ranks.addTo(map); else ranks.remove();
-  roads.setStyle(roadStyle);
-  $('critical-list').hidden = !on;
-};
-
-async function showRoute() {
-  const current = ++request, [from, to] = trip;
-  const query = new URLSearchParams({lat1: from.lat, lon1: from.lng, lat2: to.lat, lon2: to.lng});
-  addClosed(query);
-  const response = await fetch('/route?' + query);
-  const route = await response.json();
-  if (current !== request) return;  // a newer click has replaced this one
-  drawn.clearLayers();
-  dot(from, '#15803d'); dot(to, '#b91c1c');
-  if (!response.ok) { say(route.detail); return; }
-  const {normal} = route;
-  const detour = JSON.stringify(route.coords) !== JSON.stringify(normal.coords);
-  if (detour) line(normal.coords, {color: '#6b7280', weight: 5, opacity: .7, dashArray: '2 9'});
-  line(route.coords, {color: '#2563eb', weight: 6, opacity: .8});
-  let message = `${route.km} km, about ${route.minutes} min.`;
-  if (detour) message += ` Detour: +${(route.minutes - normal.minutes).toFixed(1)} min`
-    + ` (normally ${normal.km} km, ${normal.minutes} min).`;
-  else if (closed.size) message += ' Not affected by the closures.';
-  say(message + (closing ? '' : ' Click to start again.'));
-}
-
-map.on('click', e => {
-  if (closing) { clickRoad(e.latlng); return; }
-  if (!start) {
-    request++; trip = null; start = e.latlng;
-    drawn.clearLayers(); dot(start, '#15803d');
-    say('Click an end point');
-    return;
-  }
-  trip = [start, e.latlng]; start = null;
-  showRoute();
-});
-</script></body></html>"""
 
 
 if __name__ == "__main__":

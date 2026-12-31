@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gangavathi digital twin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+:root{--ink:#0f172a;--soft:#526077;--line:#dde3ea;--wash:#f4f6f9;--blue:#1d4ed8;--red:#b91c1c}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100dvh;display:flex;color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+#side{width:370px;flex:none;display:flex;flex-direction:column;border-right:1px solid var(--line);background:#fff}
+#stage{position:relative;flex:1;min-width:0}
+#map{height:100%}
+.leaflet-tile-pane{filter:grayscale(.75) opacity(.75)}
+header{padding:16px 20px 12px}
+h1{font-size:18px;margin:0}
+h2{font-size:16px;margin:0 0 4px}
+p{margin:0 0 14px;color:var(--soft)}
+button{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 12px}
+button:hover{background:var(--wash)}
+:focus-visible{outline:3px solid #93b4fd;outline-offset:1px}
+.primary{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+.primary:hover{background:#1e40af}
+.link{border:0;padding:4px 6px;color:var(--blue);background:none}
+[role=tablist]{display:flex;padding:0 12px;border-bottom:1px solid var(--line)}
+[role=tab]{flex:1;border:0;border-bottom:3px solid transparent;border-radius:0;padding:10px 4px;color:var(--soft);white-space:nowrap}
+[role=tab][aria-selected=true]{color:var(--blue);border-color:var(--blue);font-weight:600}
+#views{flex:1;overflow:auto;padding:18px 20px;min-height:0}
+
+.stop{display:flex;align-items:center;gap:10px;width:100%;text-align:left;margin-bottom:8px;min-height:46px}
+.stop.active{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+.pin{display:grid;place-items:center;flex:none;width:26px;height:26px;border-radius:50%;color:#fff;font:700 13px system-ui}
+.pin.a{background:#15803d}.pin.b{background:var(--red)}
+.leaflet-marker-icon.pin{border:2px solid #fff;box-shadow:0 1px 5px #0006}
+.card{border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:14px}
+.big{font-size:28px;font-weight:700;line-height:1.2}
+.note{margin-top:10px;padding:10px 12px;border-radius:8px;background:#fef3c7;color:#713f12}
+.note.good{background:#dcfce7;color:#14532d}
+.note.bad{background:#fee2e2;color:#7f1d1d}
+
+#bar{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:14px 0 8px;background:var(--line)}
+.row{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
+.row b{margin-left:auto;font-weight:600}
+.row small{width:66px;text-align:right;color:var(--soft)}
+.row .wide{width:100%}
+.swatch{width:14px;height:14px;border-radius:4px;flex:none}
+
+.weak{border:1px solid var(--line);border-radius:10px;margin-bottom:8px}
+.weak.open{border-color:#db2777;box-shadow:0 0 0 1px #db2777}
+.weak>button{display:flex;gap:12px;width:100%;border:0;text-align:left;background:none;align-items:center}
+.weak small{display:block;color:var(--soft);font-size:13px}
+.weak .more{padding:0 12px 12px 50px}
+.weak .more p{margin-bottom:10px}
+.rank{display:grid;place-items:center;flex:none;width:24px;height:24px;border-radius:50%;background:#db2777;color:#fff;font:700 12px system-ui}
+.leaflet-marker-icon.rank{border:2px solid #fff;box-shadow:0 1px 4px #0005}
+
+#closures{border-top:1px solid var(--line);padding:14px 20px;background:var(--wash)}
+#closures .head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#closures ul{list-style:none;margin:8px 0 0;padding:0;max-height:132px;overflow:auto}
+#closures li{display:flex;align-items:center;gap:8px;padding:3px 0}
+#closures li span{flex:1;min-width:0}
+.barred{width:18px;height:18px;border-radius:50%;flex:none;
+  background:linear-gradient(#fff,#fff) center/10px 3px no-repeat var(--red)}
+.leaflet-marker-icon.barred{border:1px solid #fff;box-shadow:0 1px 4px #0006}
+.hospital{display:grid;place-items:center;border-radius:5px;background:#fff;border:2px solid #0f172a;color:#0f172a;font:700 12px system-ui}
+
+#banner,#toast{position:absolute;left:50%;transform:translateX(-50%);z-index:1000;display:flex;align-items:center;gap:14px;
+  width:max-content;max-width:calc(100% - 24px);padding:10px 14px;border-radius:10px;background:var(--ink);color:#fff;box-shadow:0 4px 16px #0004}
+#banner{top:12px}#toast{bottom:28px}
+#banner button{color:var(--ink);padding:5px 14px;font-weight:600}
+#stage.closing #map{cursor:crosshair}
+.tip{font:14px system-ui}
+
+@media (max-width:760px){
+  body{flex-direction:column-reverse}
+  #side{width:100%;height:54dvh;border:0;border-top:1px solid var(--line)}
+  header{display:none}
+  #views{padding:14px 16px}
+  #closures{padding:10px 16px}
+  #closures ul{max-height:70px}
+}
+</style></head><body>
+<aside id="side">
+  <header><h1>Gangavathi road twin</h1></header>
+  <div role="tablist" aria-label="What do you want to see?">
+    <button role="tab" id="tab-route" aria-controls="view-route">Directions</button>
+    <button role="tab" id="tab-access" aria-controls="view-access">Hospital access</button>
+    <button role="tab" id="tab-weak" aria-controls="view-weak">Weak points</button>
+  </div>
+  <div id="views">
+    <section role="tabpanel" id="view-route" aria-labelledby="tab-route">
+      <h2>Find the fastest drive</h2>
+      <p id="route-help" aria-live="polite"></p>
+      <button class="stop" id="from"><span class="pin a">A</span><span></span></button>
+      <button class="stop" id="to"><span class="pin b">B</span><span></span></button>
+      <button class="link" id="clear" hidden>Clear trip</button>
+      <div id="route-result" aria-live="polite"></div>
+    </section>
+    <section role="tabpanel" id="view-access" aria-labelledby="tab-access">
+      <h2>How far is the nearest hospital?</h2>
+      <p>Roads are coloured by drive time. Point at or tap a road to see its time.</p>
+      <div id="access-result" aria-live="polite">Working it out…</div>
+    </section>
+    <section role="tabpanel" id="view-weak" aria-labelledby="tab-weak">
+      <h2>Which roads matter most?</h2>
+      <p>If one of these closes, trips to hospital suffer the most. Ranked by the delay and how much of the area it affects.</p>
+      <div id="weak-list">Loading…</div>
+    </section>
+  </div>
+  <div id="closures">
+    <div class="head"><h2 id="closed-title">What if a road closes?</h2><button id="close-tool">Close a road</button></div>
+    <ul id="closed-list" hidden></ul>
+    <button class="link" id="reopen" hidden>Reopen all</button>
+  </div>
+</aside>
+<main id="stage">
+  <div id="map" aria-label="Map of Gangavathi"></div>
+  <div id="banner" hidden><span>Click a road to close it. Click it again to reopen.</span><button id="done">Done</button></div>
+  <div id="toast" role="status" hidden></div>
+</main>
+<script>
+const {center, limits} = __CONFIG__;
+const $ = id => document.getElementById(id);
+// Build elements with text, never HTML: road names come from OpenStreetMap.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+const BANDS = ['#15803d', '#eab308', '#ea580c', '#991b1b'].map((color, i) => ({
+  color, weight: i ? 3.5 : 2.5,
+  label: i === 0 ? `Under ${limits[0]} min`
+    : i < limits.length ? `${limits[i - 1]} to ${limits[i]} min` : `Over ${limits[i - 1]} min`,
+}));
+BANDS.push({label: 'No route on this map', color: '#7e22ce', weight: 5});
+
+const map = L.map('map', {zoomControl: false}).setView(center, 13);
+L.control.zoom({position: 'topright'}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
+
+let view = 'route', closing = false, hovered = null;
+let picking = 'from', routeRequest = 0;
+let reach = null, reachRequest = 0;
+let weak = [], selected = null;
+const trip = {from: null, to: null};
+const closed = new Map();     // segment id -> {layer, marker}
+const layers = new Map();     // segment id -> road on the map
+const weakWeights = new Map();  // segment id -> line weight in the weak points view
+const lines = L.layerGroup().addTo(map), hospitals = L.layerGroup(), ranks = L.layerGroup();
+
+/* ---------- Messages and server ---------- */
+let toastTimer;
+function toast(message, stay) {
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  if (!stay) toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3500);
+}
+async function ask(path, params = {}) {
+  const query = new URLSearchParams(params);
+  if (path !== '/roads') closed.forEach((_, id) => query.append('closed', id));
+  let response;
+  try { response = await fetch(`${path}?${query}`); }
+  catch { toast('Cannot reach the app. Check that it is still running.', true); throw new Error('offline'); }
+  const data = await response.json();
+  if (response.status >= 500) toast('Something went wrong. Please try again.');
+  return {ok: response.ok, data};
+}
+
+/* ---------- Roads ---------- */
+const nameOf = layer => layer.feature.properties.name;
+const inText = layer => nameOf(layer).replace('Unnamed road', 'unnamed road');
+const idOf = layer => layer.feature.properties.id;
+
+function roadStyle(road) {
+  const {id} = road.properties;
+  if (closed.has(id)) return {color: '#0f172a', weight: 5, opacity: 1, dashArray: '4 7'};
+  if (view === 'access' && reach?.bands[id] !== undefined) {
+    const {color, weight} = BANDS[reach.bands[id]];
+    return {color, weight, opacity: .9, dashArray: null};
+  }
+  if (view === 'weak' && weakWeights.has(id))
+    return {color: '#db2777', weight: weakWeights.get(id) + (id === selected ? 4 : 0), opacity: 1, dashArray: null};
+  return {color: '#64748b', weight: 2, opacity: .5, dashArray: null};
+}
+const roads = L.geoJSON(null, {renderer: L.canvas(), interactive: false, style: roadStyle,
+  onEachFeature: (road, layer) => layers.set(road.properties.id, layer)}).addTo(map);
+
+function nearestRoad(latlng, limit = 12) {
+  const point = map.latLngToLayerPoint(latlng);
+  let nearest = null, best = limit;
+  layers.forEach(layer => {
+    const hit = layer.closestLayerPoint(point);
+    if (hit && hit.distance < best) { nearest = layer; best = hit.distance; }
+  });
+  return nearest;
+}
+function middleOf(layer) {
+  const points = layer.getLatLngs(), i = Math.floor((points.length - 1) / 2);
+  return L.latLngBounds(points[i], points[i + 1]).getCenter();
+}
+function whereIs(point) {
+  const metres = map.distance(center, point);
+  if (metres < 700) return 'in the town centre';
+  const east = (point.lng - center[1]) * Math.cos(center[0] * Math.PI / 180), north = point.lat - center[0];
+  const names = ['east', 'north-east', 'north', 'north-west', 'west', 'south-west', 'south', 'south-east'];
+  const turn = Math.round(Math.atan2(north, east) / (Math.PI / 4));
+  return `${(metres / 1000).toFixed(1)} km ${names[(turn + 8) % 8]} of the centre`;
+}
+
+/* Point at a road to see what it is before clicking. */
+const glow = L.polyline([], {color: '#2563eb', weight: 11, opacity: .45, interactive: false}).addTo(map);
+const tip = L.tooltip({className: 'tip', direction: 'top', offset: [0, -8]});
+function hover(latlng) {
+  const layer = latlng && (closing || view === 'access') ? nearestRoad(latlng) : null;
+  if (!layer) { hovered = null; glow.setLatLngs([]); tip.remove(); return; }
+  if (layer !== hovered) { hovered = layer; glow.setLatLngs(layer.getLatLngs()); }
+  const id = idOf(layer), minutes = reach?.minutes[id];
+  const text = closing ? `${closed.has(id) ? 'Reopen' : 'Close'} ${inText(layer)}`
+    : `${nameOf(layer)}: ` + (closed.has(id) ? 'closed'
+      : minutes == null ? 'no route to a hospital on this map' : `${minutes} min to a hospital`);
+  tip.setContent(el('span', {textContent: text})).setLatLng(latlng).addTo(map);
+}
+let frame, pointer = null;  // where the mouse is on the map
+function refreshHover() {
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(() => hover(pointer));
+}
+map.on('mousemove', e => { pointer = e.latlng; refreshHover(); });
+map.on('mouseout', () => { pointer = null; refreshHover(); });
+
+/* ---------- Tabs ---------- */
+const VIEWS = ['route', 'access', 'weak'];
+function show(next) {
+  view = next;
+  setClosing(false);
+  VIEWS.forEach(name => {
+    const on = name === view, tab = $(`tab-${name}`);
+    tab.setAttribute('aria-selected', on);
+    tab.tabIndex = on ? 0 : -1;
+    $(`view-${name}`).hidden = !on;
+  });
+  $('views').scrollTop = 0;
+  const toggle = (group, on) => on ? group.addTo(map) : group.remove();
+  toggle(lines, view === 'route');
+  toggle(hospitals, view === 'access');
+  toggle(ranks, view === 'weak');
+  roads.setStyle(roadStyle);
+}
+VIEWS.forEach((name, i) => {
+  $(`tab-${name}`).onclick = () => show(name);
+  $(`tab-${name}`).onkeydown = e => {
+    const step = {ArrowRight: 1, ArrowLeft: -1}[e.key];
+    if (!step) return;
+    const next = VIEWS[(i + step + VIEWS.length) % VIEWS.length];
+    show(next); $(`tab-${next}`).focus();
+  };
+});
+
+/* ---------- Directions ---------- */
+function renderTrip() {
+  const labels = {from: 'Choose a start point', to: 'Choose a destination'};
+  for (const end of ['from', 'to']) {
+    $(end).lastElementChild.textContent = trip[end] ? trip[end].label : labels[end];
+    $(end).classList.toggle('active', picking === end);
+  }
+  $('route-help').textContent = picking === 'from' ? 'Click the map where the trip starts.'
+    : picking === 'to' ? 'Now click where you want to go.'
+    : 'To change the trip, drag A or B on the map.';
+  $('clear').hidden = !trip.from && !trip.to;
+}
+function setStop(end, latlng) {
+  const road = nearestRoad(latlng, Infinity), name = road && nameOf(road);
+  const label = !name || name === 'Unnamed road' ? `Point ${whereIs(latlng)}` : `Near ${name}`;
+  let marker = trip[end]?.marker;
+  if (marker) marker.setLatLng(latlng);
+  else {
+    const letter = end === 'from' ? 'A' : 'B';
+    marker = L.marker(latlng, {draggable: true, title: `${letter}: drag to move`, zIndexOffset: 1000,
+      icon: L.divIcon({className: `pin ${letter.toLowerCase()}`, html: letter, iconSize: [28, 28]})});
+    marker.on('dragend', () => setStop(end, marker.getLatLng()));
+    lines.addLayer(marker);
+  }
+  trip[end] = {latlng, label, marker};
+  picking = !trip.from ? 'from' : !trip.to ? 'to' : null;
+  renderTrip();
+  updateRoute();
+}
+let routeLines = [];
+function clearRoute() {
+  routeLines.forEach(line => lines.removeLayer(line));
+  routeLines = [];
+  $('route-result').replaceChildren();
+}
+async function updateRoute() {
+  const current = ++routeRequest;
+  if (!trip.from || !trip.to) { clearRoute(); return; }
+  const a = trip.from.latlng, b = trip.to.latlng;
+  const {ok, data} = await ask('/route', {lat1: a.lat, lon1: a.lng, lat2: b.lat, lon2: b.lng});
+  if (current !== routeRequest) return;  // a newer change has replaced this one
+  clearRoute();
+  if (!ok) {
+    $('route-result').append(el('div', {className: 'note bad', textContent: data.detail}));
+    return;
+  }
+  const {normal} = data;
+  const detour = JSON.stringify(data.coords) !== JSON.stringify(normal.coords);
+  const draw = (coords, style) => {
+    const line = L.polyline(coords.map(([x, y]) => [y, x]), {interactive: false, ...style});
+    lines.addLayer(line); routeLines.push(line);
+  };
+  if (detour) draw(normal.coords, {color: '#475569', weight: 5, opacity: .8, dashArray: '2 9'});
+  draw(data.coords, {color: '#fff', weight: 10, opacity: .9});
+  draw(data.coords, {color: '#2563eb', weight: 6, opacity: 1});
+  const card = el('div', {className: 'card'},
+    el('div', {className: 'big', textContent: `${data.minutes} min`}),
+    el('div', {textContent: `${data.km} km, fastest open route`}));
+  if (detour) card.append(el('div', {className: 'note', textContent:
+    `Detour adds ${(data.minutes - normal.minutes).toFixed(1)} min. The usual route (dotted) takes ${normal.minutes} min.`}));
+  else if (closed.size) card.append(el('div', {className: 'note good', textContent: 'The closed roads do not affect this trip.'}));
+  $('route-result').append(card);
+  card.scrollIntoView({block: 'nearest'});
+}
+for (const end of ['from', 'to']) $(end).onclick = () => { setClosing(false); picking = end; renderTrip(); };
+$('clear').onclick = () => {
+  for (const end of ['from', 'to']) { if (trip[end]) lines.removeLayer(trip[end].marker); trip[end] = null; }
+  picking = 'from';
+  renderTrip(); updateRoute();
+};
+
+/* ---------- Hospital access ---------- */
+async function updateReach() {
+  const current = ++reachRequest;
+  const {ok, data} = await ask('/reach');
+  if (!ok || current !== reachRequest) return;
+  reach = data;
+  roads.setStyle(roadStyle);
+  refreshHover();
+  const sum = list => list.reduce((a, b) => a + b, 0);
+  const total = sum(data.km), share = Math.round(100 * sum(data.km.slice(0, 2)) / total);
+  const bar = el('div', {id: 'bar'});
+  bar.setAttribute('aria-hidden', true);
+  const rows = BANDS.map(({label, color}, i) => {
+    const part = el('span'); part.style.cssText = `background:${color};width:${100 * data.km[i] / total}%`;
+    bar.append(part);
+    const swatch = el('span', {className: 'swatch'}); swatch.style.background = color;
+    const change = data.km[i] - data.normal_km[i];
+    const row = el('div', {className: 'row'}, swatch, label, el('b', {textContent: `${data.km[i]} km`}));
+    if (closed.size) row.append(el('small', {textContent:
+      Math.abs(change) < .05 ? 'same' : `${change > 0 ? '+' : '−'}${Math.abs(change).toFixed(1)}`}));
+    return row;
+  });
+  if (closed.size) rows.unshift(el('div', {className: 'row'}, el('small', {className: 'wide', textContent: 'Change from all roads open'})));
+  const result = [el('div', {className: 'big', textContent: `${share}%`}),
+    el('div', {textContent: `of roads are within ${limits[1]} minutes of a hospital`}), bar, ...rows];
+  if (closed.size) {
+    const worse = sum(data.km.slice(2)) - sum(data.normal_km.slice(2));
+    const roadsClosed = `With ${plural(closed.size, 'road')} closed, `;
+    result.push(el('div', {className: worse >= .05 ? 'note bad' : 'note good', textContent: roadsClosed + (worse >= .05
+      ? `${worse.toFixed(1)} km more road is over ${limits[1]} minutes from a hospital.`
+      : `no more roads are pushed over ${limits[1]} minutes from a hospital.`)}));
+  }
+  $('access-result').replaceChildren(...result);
+}
+
+/* ---------- Weak points ---------- */
+function selectWeak(id, fromMap) {
+  selected = selected === id && !fromMap ? null : id;
+  document.querySelectorAll('.weak').forEach(card => {
+    const on = +card.dataset.id === selected;
+    card.classList.toggle('open', on);
+    card.firstElementChild.setAttribute('aria-expanded', on);
+    card.lastElementChild.hidden = !on;
+    if (on) card.scrollIntoView({block: 'nearest'});
+  });
+  roads.setStyle(roadStyle);
+  if (selected !== null && !fromMap) map.panTo(middleOf(layers.get(id)));
+}
+function renderWeak() {
+  $('weak-list').replaceChildren(...weak.map((road, i) => {
+    const layer = layers.get(road.id), middle = middleOf(layer);
+    weakWeights.set(road.id, 7);
+    road.similar.forEach(id => weakWeights.set(id, 4));
+    const effects = [];
+    if (road.cut_off_km) effects.push(`${road.cut_off_km} km of road has no other way to a hospital on this map.`);
+    if (road.slower_km) effects.push(`Trips from ${road.slower_km} km of road take ${road.extra_minutes} min longer on average.`);
+    const headline = road.slower_km ? `+${road.extra_minutes} min to hospital` : road.cut_off_km ? 'No other way on this map' : 'Small delays';
+    const head = el('button', {onclick: () => selectWeak(road.id)}, el('span', {className: 'rank', textContent: i + 1}),
+      el('span', {}, el('b', {textContent: `${nameOf(layer)}: ${headline}`}), el('small', {textContent: `Affects ${(road.slower_km + road.cut_off_km).toFixed(1)} km of road, ${whereIs(middle)}`})));
+    head.setAttribute('aria-expanded', false);
+    const more = el('div', {className: 'more', hidden: true}, el('p', {textContent: effects.join(' ') || 'Causes delays of under a minute.'}),
+      el('button', {className: 'primary', textContent: 'Close it and see the effect', onclick: () => {
+        if (!closed.has(road.id)) toggleRoad(layer);
+        show('access');
+      }}));
+    const card = el('div', {className: 'weak'}, head, more);
+    card.dataset.id = road.id;
+    L.marker(middle, {title: `${i + 1}. ${nameOf(layer)}`, icon: L.divIcon({className: 'rank', html: i + 1, iconSize: [24, 24]})})
+      .on('click', () => { if (!closing) selectWeak(road.id, true); }).addTo(ranks);
+    return card;
+  }));
+}
+
+/* ---------- Closures ---------- */
+function setClosing(on) {
+  closing = on;
+  $('stage').classList.toggle('closing', on);
+  $('banner').hidden = !on;
+  $('close-tool').textContent = on ? 'Done' : 'Close a road';
+  refreshHover();
+}
+function toggleRoad(layer) {
+  const id = idOf(layer), old = closed.get(id);
+  if (old) { old.marker.remove(); closed.delete(id); }
+  else closed.set(id, {layer, marker: L.marker(middleOf(layer),
+    {interactive: false, icon: L.divIcon({className: 'barred', iconSize: [20, 20]})}).addTo(map)});
+  toast(`${old ? 'Reopened' : 'Closed'} ${inText(layer)}`);
+  closuresChanged();
+}
+function closuresChanged() {
+  $('closed-title').textContent = closed.size ? `${plural(closed.size, 'road')} closed` : 'What if a road closes?';
+  $('closed-list').hidden = !closed.size;
+  $('reopen').hidden = closed.size < 2;
+  $('closed-list').replaceChildren(...[...closed.values()].map(({layer}) => {
+    const button = el('button', {className: 'link', textContent: 'Reopen', onclick: () => toggleRoad(layer)});
+    button.setAttribute('aria-label', `Reopen ${nameOf(layer)}`);
+    return el('li', {}, el('i', {className: 'barred'}), el('span', {textContent: `${nameOf(layer)}, ${whereIs(middleOf(layer))}`}), button);
+  }));
+  roads.setStyle(roadStyle);
+  refreshHover();
+  updateRoute(); updateReach();
+}
+$('close-tool').onclick = () => setClosing(!closing);
+$('done').onclick = () => setClosing(false);
+$('reopen').onclick = () => {
+  closed.forEach(({marker}) => marker.remove());
+  closed.clear();
+  toast('All roads reopened');
+  closuresChanged();
+};
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && closing) setClosing(false); });
+
+map.on('click', e => {
+  if (!layers.size) return;
+  if (closing) {
+    const road = nearestRoad(e.latlng);
+    if (road) toggleRoad(road); else toast('No road there. Click closer to a road.');
+  } else if (view === 'route') {
+    if (picking) setStop(picking, e.latlng);
+    else toast('Drag A or B to change the trip, or choose Clear trip.');
+  }
+});
+
+/* ---------- Start ---------- */
+async function start() {
+  renderTrip();
+  show('route');
+  toast('Loading roads…', true);
+  const [roadData, places, critical] = await Promise.all([ask('/roads'), ask('/hospitals'), ask('/critical')]);
+  roads.addData(roadData.data);
+  places.data.forEach(({name, lat, lon}) => L.marker([lat, lon], {title: name, alt: name,
+    icon: L.divIcon({className: 'hospital', html: 'H', iconSize: [20, 20]})}).addTo(hospitals));
+  weak = critical.data;
+  renderWeak();
+  $('toast').hidden = true;
+  updateReach();
+}
+start();
+new ResizeObserver(() => map.invalidateSize()).observe($('map'));
+</script></body></html>

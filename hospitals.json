@@ -1,0 +1,15 @@
+[
+  {"use": true,  "name": "Government Subdivision Hospital", "lat": 15.42587, "lon": 76.52901},
+  {"use": true,  "name": "Dr G Chandrappa Multi Speciality Hospital", "lat": 15.42646, "lon": 76.53169},
+  {"use": true,  "name": "Yashoda Hospital", "lat": 15.42869, "lon": 76.53172},
+  {"use": true,  "name": "Piyush Hospital", "lat": 15.4398, "lon": 76.52256},
+  {"use": true,  "name": "Amar Hospital", "lat": 15.4356, "lon": 76.53571},
+  {"use": true,  "name": "Mallikarjun Multi Speciality Hospital", "lat": 15.43532, "lon": 76.53631},
+  {"use": true,  "name": "City Hospital Multi Speciality", "lat": 15.43498, "lon": 76.53569},
+  {"use": false, "name": "Shusrusha Nursing Home", "lat": 15.43451, "lon": 76.52948},
+  {"use": false, "name": "Sri Vinayaka Nursing Home", "lat": 15.4353, "lon": 76.5314},
+  {"use": false, "name": "Ceracare Center", "lat": 15.43196, "lon": 76.52778},
+  {"use": false, "name": "Maruthi Eye and Dental Hospital", "lat": 15.43367, "lon": 76.52867},
+  {"use": false, "name": "Clarity Diagnostics", "lat": 15.43855, "lon": 76.53718},
+  {"use": false, "name": "Veterinary Hospital", "lat": 15.43939, "lon": 76.52625}
+]

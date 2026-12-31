@@ -1,18 +1,21 @@
-"""Gangavathi digital twin - routes, road closures and hospital reach.
+"""Gangavathi digital twin - routes, closures, hospital reach and critical roads.
 
 Setup:  pip install osmnx scikit-learn fastapi uvicorn
 Run:    python gangavathi_twin.py
 Open:   http://127.0.0.1:8000  (click a start point, then an end point)
         Use "Close roads" to block roads and see how the route changes.
         Use "Hospital reach" to colour roads by drive time to a hospital.
+        Use "Critical roads" to see which closures would hurt hospital access most.
 
 The first run downloads the roads from OpenStreetMap and saves them to
-gangavathi.graphml. Delete that file to download fresh roads.
+gangavathi_8000m.graphml. Delete that file to download fresh roads.
 
 Hospitals are listed in hospitals.json (from OpenStreetMap). Set "use" to true
 or false to choose which ones count, or add missing ones, then restart.
 """
+import heapq
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import networkx as nx
@@ -22,10 +25,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 CENTER = (15.4334, 76.5293)  # latitude, longitude
-RADIUS_M = 3500              # metres from the centre to each edge of the map
-GRAPH_FILE = Path(__file__).with_name("gangavathi.graphml")
+RADIUS_M = 8000              # metres from the centre to each edge of the map
+GRAPH_FILE = Path(__file__).with_name(f"gangavathi_{RADIUS_M}m.graphml")
 HOSPITALS_FILE = Path(__file__).with_name("hospitals.json")
-REACH_MINUTES = (5, 10)      # limits between the hospital reach colours
+REACH_MINUTES = (5, 10, 20)  # limits between the hospital reach colours
+CRITICAL_COUNT = 10          # how many critical roads to list
+CUT_OFF_MINUTES = 60         # delay assumed for roads left with no route, for ranking
 
 # Assumed average speeds in km/h, used where OpenStreetMap has no speed limit.
 # These are guesses: adjust them to what you see on the road.
@@ -130,6 +135,98 @@ def hospital_reach(graph, sources, closed=frozenset()):
     return reach
 
 
+def closure_effects(graph, sources):
+    """Work out how closing each segment would slow trips to a hospital.
+
+    Returns {closed segment: {affected segment: extra minutes, or None if cut off}}.
+    Closing a road only matters to junctions whose quickest trip uses it, so
+    only those are recalculated. That is much faster than starting again.
+    """
+    base = hospital_reach(graph, sources)
+    times, paths = nx.multi_source_dijkstra(
+        graph.reverse(copy=False), sources, weight=open_time(frozenset()))
+    feeders, users = defaultdict(list), {}
+    for node, path in paths.items():
+        if len(path) > 1:  # path[-2] is the next junction on the way to a hospital
+            feeders[path[-2]].append(node)
+            users[node] = fastest_open(graph[node][path[-2]], frozenset())["segment"]
+    ends = defaultdict(list)  # segment -> (junction it leads to, travel time)
+    for _, v, data in graph.edges(data=True):
+        ends[data["segment"]].append((v, data["travel_time"]))
+
+    effects = {}
+    for root, closed in users.items():
+        # Everyone whose trip passes through root is affected.
+        affected, stack = {root}, [root]
+        while stack:
+            new = feeders[stack.pop()]
+            affected.update(new)
+            stack.extend(new)
+        # Find their next best way: first out of the affected area, then within it.
+        queue = [(data["travel_time"] + times[y], x)
+                 for x in affected for _, y, data in graph.out_edges(x, data=True)
+                 if y not in affected and y in times and data["segment"] != closed]
+        heapq.heapify(queue)
+        retimed = {}
+        while queue:
+            seconds, x = heapq.heappop(queue)
+            if x in retimed:
+                continue
+            retimed[x] = seconds
+            for w, _, data in graph.in_edges(x, data=True):
+                if w in affected and w not in retimed and data["segment"] != closed:
+                    heapq.heappush(queue, (seconds + data["travel_time"], w))
+        effect = effects.setdefault(closed, {})
+        for segment in {d["segment"] for *_, d in graph.in_edges(affected, data=True)} - {closed}:
+            options = [(retimed.get(v) if v in affected else times[v], t)
+                       for v, t in ends[segment]]
+            best = min((s + t / 2 for s, t in options if s is not None), default=None)
+            extra = None if best is None else best / 60 - base[segment]
+            if extra is None or extra > 1e-6:
+                effect[segment] = extra
+    return effects
+
+
+def critical_roads(graph, sources):
+    """Rank the closures that would hurt hospital access most.
+
+    The score is km of road affected x extra minutes. Neighbouring stretches
+    whose closure hits mostly the same roads are listed once, as "similar".
+    """
+    km = {d["segment"]: d["length"] / 1000 for *_, d in graph.edges(data=True)}
+    effects = closure_effects(graph, sources)
+
+    def score(segment):
+        return sum(km[s] * (CUT_OFF_MINUTES if extra is None else extra)
+                   for s, extra in effects[segment].items())
+
+    def total(segments):
+        return sum(km[s] for s in segments)
+
+    ranked = []
+    for segment in sorted(effects, key=score, reverse=True):
+        effect = effects[segment]
+        if not effect:
+            break
+        # The closed stretch itself is counted, so that neighbours overlap fully.
+        hit = effect.keys() | {segment}
+        for road in ranked:
+            if total(hit & road["hit"]) >= total(hit | road["hit"]) / 2:
+                road["similar"].append(segment)
+                break
+        else:
+            if len(ranked) < CRITICAL_COUNT:
+                slower = {s: e for s, e in effect.items() if e is not None and e >= 1}
+                slower_km = total(slower)
+                ranked.append({
+                    "id": segment, "similar": [], "hit": hit,
+                    "cut_off_km": round(total(s for s, e in effect.items() if e is None), 1),
+                    "slower_km": round(slower_km, 1),
+                    "extra_minutes": round(sum(km[s] * e for s, e in slower.items())
+                                           / slower_km, 1) if slower else 0})
+    return [{k: v for k, v in road.items() if k != "hit"} for road in ranked]
+
+
 def create_app(graph, hospitals):
     app = FastAPI(title="Gangavathi digital twin")
     # One feature per segment, so a two-way road is drawn and clicked once.
@@ -137,7 +234,7 @@ def create_app(graph, hospitals):
     roads = {"type": "FeatureCollection", "features": [
         {"type": "Feature",
          "properties": {"id": segment,
-                        "name": text(d.get("name", "Unnamed road")),
+                        "name": text(d.get("name") or d.get("ref") or "Unnamed road"),
                         "type": text(d.get("highway", "")),
                         "speed": round(d["speed_kph"])},
          "geometry": {"type": "LineString", "coordinates": edge_coords(graph, u, v, d)}}
@@ -158,6 +255,7 @@ def create_app(graph, hospitals):
         return bands, [round(k, 1) for k in km]
 
     normal_km = reach_bands(frozenset())[1]
+    critical = critical_roads(graph, sources)
 
     @app.get("/", response_class=HTMLResponse)
     def home():
@@ -192,6 +290,10 @@ def create_app(graph, hospitals):
         bands, km = reach_bands(set(closed))
         return {"bands": bands, "km": km, "normal_km": normal_km}
 
+    @app.get("/critical")
+    def get_critical():
+        return critical
+
     return app
 
 
@@ -203,13 +305,18 @@ PAGE = """<!doctype html>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
  html,body,#map{height:100%;margin:0}
- #panel{position:absolute;z-index:1000;top:12px;right:12px;max-width:250px;
+ #panel{position:absolute;z-index:1000;top:12px;right:12px;width:280px;
   background:#fff;padding:12px 16px;border-radius:8px;
-  font:15px system-ui;box-shadow:0 2px 10px #0003}
+  font:15px system-ui;box-shadow:0 2px 10px #0003;
+  box-sizing:border-box;max-height:calc(100% - 50px);overflow:auto}
  #panel button{font:inherit;margin:10px 6px 0 0;padding:4px 10px;cursor:pointer}
  #panel button[aria-pressed=true]{background:#1f2937;color:#fff}
  #reach-key{margin-top:10px;font-size:14px;line-height:1.6}
  #reach-key i{display:inline-block;width:20px;height:5px;margin-right:8px;vertical-align:middle}
+ #critical-list{margin-top:10px;font-size:14px}
+ #critical-list button{display:block;width:100%;margin:4px 0 0;text-align:left;font-size:13px}
+ .rank{background:#db2777;border:2px solid #fff;border-radius:50%;color:#fff;
+  font:bold 12px/18px system-ui;text-align:center}
  .hospital{background:#fff;border:2px solid #be123c;border-radius:4px;color:#be123c;
   font:bold 13px/16px system-ui;text-align:center}
  #closures{margin-top:8px;color:#555}
@@ -218,11 +325,13 @@ PAGE = """<!doctype html>
  <div id="message" role="status">Click a start point</div>
  <button id="mode" aria-pressed="false">Close roads</button><button id="reopen" hidden>Reopen all</button>
  <button id="reach" aria-pressed="false">Hospital reach</button>
+ <button id="critical" aria-pressed="false">Critical roads</button>
  <div id="closures"></div>
  <div id="reach-key" hidden></div>
+ <div id="critical-list" hidden></div>
 </div>
 <script>
-const map = L.map('map').setView(__CENTER__, 14);
+const map = L.map('map').setView(__CENTER__, 13);
 const $ = id => document.getElementById(id);
 const say = message => { $('message').textContent = message; };
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
@@ -231,27 +340,32 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
 const OPEN = {color: '#52708f', weight: 2, opacity: .8, dashArray: null};
 const CLOSED = {color: '#111', weight: 5, opacity: 1, dashArray: '4 7'};
 const LIMITS = __REACH_MINUTES__;
-const BANDS = [
-  {label: `Under ${LIMITS[0]} min`, color: '#15803d', weight: 2},
-  {label: `${LIMITS[0]} to ${LIMITS[1]} min`, color: '#f59e0b', weight: 3},
-  {label: `Over ${LIMITS[1]} min`, color: '#dc2626', weight: 3},
-  {label: 'No route on this map', color: '#7e22ce', weight: 5},
-];
+const COLORS = ['#15803d', '#eab308', '#ea580c', '#991b1b'];
+const BANDS = COLORS.map((color, i) => ({
+  color, weight: i ? 3 : 2,
+  label: i === 0 ? `Under ${LIMITS[0]} min`
+    : i < LIMITS.length ? `${LIMITS[i - 1]} to ${LIMITS[i]} min` : `Over ${LIMITS[i - 1]} min`,
+}));
+BANDS.push({label: 'No route on this map', color: '#7e22ce', weight: 5});
 const closed = new Map();  // segment id -> road on the map
 const drawn = L.layerGroup().addTo(map);
 let closing = false, start = null, trip = null, request = 0;
+const layers = new Map();  // segment id -> road on the map
+const critical = new Map();  // segment id -> line weight, while critical roads are shown
 let reach = null, reachRequest = 0;  // reach is null while hospital reach is off
 
 function roadStyle(road) {
   const {id} = road.properties;
   if (closed.has(id)) return CLOSED;
+  if (critical.has(id)) return {...OPEN, color: '#db2777', weight: critical.get(id), opacity: 1};
   const band = reach && BANDS[reach[id]];
   return band ? {...OPEN, color: band.color, weight: band.weight} : OPEN;
 }
-const roads = L.geoJSON(null, {renderer: L.canvas(), interactive: false, style: roadStyle}).addTo(map);
-fetch('/roads').then(r => r.json()).then(data => roads.addData(data));
+const roads = L.geoJSON(null, {renderer: L.canvas(), interactive: false, style: roadStyle,
+  onEachFeature: (road, layer) => layers.set(road.properties.id, layer)}).addTo(map);
+const loaded = fetch('/roads').then(r => r.json()).then(data => { roads.addData(data); });
 
-function toggleRoad(latlng) {
+function clickRoad(latlng) {
   // Pick the nearest road, as long as the click is within 12 pixels of it.
   const point = map.latLngToLayerPoint(latlng);
   let nearest = null, best = 12;
@@ -260,15 +374,21 @@ function toggleRoad(latlng) {
     if (hit && hit.distance < best) { nearest = layer; best = hit.distance; }
   });
   if (!nearest) { say('No road there. Click closer to a road.'); return; }
-  const {id, name} = nearest.feature.properties;
-  if (closed.delete(id)) { nearest.setStyle(roadStyle(nearest.feature)); say(`Reopened: ${name}`); }
-  else { closed.set(id, nearest); nearest.setStyle(CLOSED).bringToFront(); say(`Closed: ${name}`); }
+  toggleRoad(nearest);
+}
+
+function toggleRoad(layer) {
+  const {id, name} = layer.feature.properties;
+  if (closed.delete(id)) { layer.setStyle(roadStyle(layer.feature)); say(`Reopened: ${name}`); }
+  else { closed.set(id, layer); layer.setStyle(CLOSED).bringToFront(); say(`Closed: ${name}`); }
   closuresChanged();
 }
 
 function closuresChanged() {
   $('closures').textContent = closed.size ? `Closed road segments: ${closed.size}` : '';
   $('reopen').hidden = !closed.size;
+  document.querySelectorAll('#critical-list button').forEach(button =>
+    button.setAttribute('aria-pressed', closed.has(+button.dataset.id)));
   if (trip) showRoute();
   if (reach) showReach();
 }
@@ -315,14 +435,56 @@ async function showReach() {
   }).join('');
 }
 
-$('reach').onclick = () => {
-  const on = $('reach').getAttribute('aria-pressed') !== 'true';
+function setReach(on) {
   $('reach').setAttribute('aria-pressed', on);
-  if (on) { hospitals.addTo(map); reach = {}; showReach(); return; }
+  if (on) { hospitals.addTo(map); reach ??= {}; showReach(); return; }
   reachRequest++; reach = null;
   hospitals.remove();
   roads.setStyle(roadStyle);
   $('reach-key').hidden = true;
+}
+$('reach').onclick = () => setReach(!reach);
+
+const ranks = L.layerGroup();
+const criticalRoads = Promise.all([fetch('/critical').then(r => r.json()), loaded]).then(([list]) => {
+  $('critical-list').innerHTML = '<b>Worst roads to lose</b><div>Click one to close or reopen it</div>';
+  list.forEach((road, i) => {
+    const layer = layers.get(road.id), points = layer.getLatLngs();
+    const k = Math.floor((points.length - 1) / 2);
+    const middle = L.latLngBounds(points[k], points[k + 1]).getCenter();
+    const effects = [];
+    if (road.cut_off_km) effects.push(`${road.cut_off_km} km with no route`);
+    if (road.slower_km) effects.push(`${road.slower_km} km slower by ${road.extra_minutes} min on average`);
+    const button = document.createElement('button');
+    button.dataset.id = road.id;
+    button.textContent = `${i + 1}. ${layer.feature.properties.name}: ${effects.join(', ') || 'small delays'}`;
+    button.setAttribute('aria-pressed', closed.has(road.id));
+    const toggle = () => {
+      if (!reach) setReach(true);
+      toggleRoad(layer);
+      if (!map.getBounds().contains(middle)) map.panTo(middle);
+    };
+    button.onclick = toggle;
+    $('critical-list').append(button);
+    L.marker(middle, {title: button.textContent,
+      icon: L.divIcon({className: 'rank', html: i + 1, iconSize: [18, 18]})}).on('click', toggle).addTo(ranks);
+  });
+  return list;
+});
+
+$('critical').onclick = async () => {
+  const on = $('critical').getAttribute('aria-pressed') !== 'true';
+  $('critical').setAttribute('aria-pressed', on);
+  const list = await criticalRoads;
+  if (on !== ($('critical').getAttribute('aria-pressed') === 'true')) return;  // clicked again
+  critical.clear();
+  if (on) list.forEach(road => {
+    road.similar.forEach(id => critical.set(id, 4));
+    critical.set(road.id, 7);
+  });
+  if (on) ranks.addTo(map); else ranks.remove();
+  roads.setStyle(roadStyle);
+  $('critical-list').hidden = !on;
 };
 
 async function showRoute() {
@@ -347,7 +509,7 @@ async function showRoute() {
 }
 
 map.on('click', e => {
-  if (closing) { toggleRoad(e.latlng); return; }
+  if (closing) { clickRoad(e.latlng); return; }
   if (!start) {
     request++; trip = null; start = e.latlng;
     drawn.clearLayers(); dot(start, '#15803d');
@@ -363,4 +525,5 @@ map.on('click', e => {
 if __name__ == "__main__":
     town = add_segment_ids(add_times(load_graph()))
     print(f"Loaded {len(town.nodes)} junctions and {len(town.edges)} road segments")
+    print("Ranking critical roads...")
     uvicorn.run(create_app(town, load_hospitals()), host="127.0.0.1", port=8000)
